@@ -13,7 +13,12 @@ screen \- screen manager with VT100/ANSI terminal emulation
 ] [
 .B \-e\fIxy\fP
 ] [
-.B \-c \fIcmd args\fP ]
+.B \-c \fIcmd args\fP ] [
+.B \-ls
+] [
+.B \-r [\fIsession\fP] ] [
+.B \-wipe
+]
 .ta .5i 1.8i
 .SH DESCRIPTION
 .I screen
@@ -48,6 +53,17 @@ switches to the previously displayed window;
 when no more windows are left,
 .I screen
 exits.
+.PP
+A running session can be detached from the terminal with the command
+key sequence \*QC-a d\*U. Detached sessions keep their windows and
+processes running. Detached sessions can be listed with
+.B screen -ls
+and reattached with
+.B screen -r [session]
+(if only one session exists, the session name can be omitted).
+Stale socket entries can be removed with
+.B screen -wipe
+.
 .SH "COMMAND KEYS"
 An easier way to create a new window is to type \*QC-a c\*U (the notation
 \*QC-x\*U will be used as a shorthand for Control-x in this manual; x is
@@ -100,6 +116,8 @@ started in the window is displayed; the current window is marked with a
 `*'.
 .IP "\fBC-a v\fP or \fBC-a C-v\fP"
 Display the version.
+.IP "\fBC-a d\fP or \fBC-a C-d\fP"
+Detach this screen session from the current terminal.
 .IP "\fBC-a a\fP\0\0\0\0\0"
 Send the character \*QC-a\*U to the processes running in the window.
 .IP

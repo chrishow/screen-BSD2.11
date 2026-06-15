@@ -1,6 +1,11 @@
 This is a port of the very first version of the 'screen' multiplexer to 
 BSD2.11, suitable for running on a PDP-11. 
 
+I have also added detaching and reattaching sessions a la GNU screen.
+
+Port and additions by Chris How (and Copilot). https://github.com/chrishow/
+
+
 
 
 ## Original README:

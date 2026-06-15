@@ -24,6 +24,7 @@ static char ScreenVersion[] = "screen 1.1b-BSD2.11 20-Mar-87/15-Jun-26";
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/dir.h>
 #include "screen.h"
 
 #ifndef FD_SET
@@ -41,7 +42,10 @@ typedef struct
 #define MAXWIN 10
 #define MAXARGS 64
 #define MAXLINE 1024
-#define MSGWAIT 4
+#define MSGWAIT 5
+
+/* Set to 1 to enable /tmp/screen.log diagnostics. */
+#define SCREEN_DEBUG_LOG 0
 
 #define DEFAULT_SHELL "/bin/sh"
 
@@ -50,6 +54,7 @@ typedef struct
 #define PtyProto "/dev/ptyXY"
 #define TtyProto "/dev/ttyXY"
 
+#if SCREEN_DEBUG_LOG
 void debug_log(msg) char *msg;
 {
     FILE *fp;
@@ -61,6 +66,9 @@ void debug_log(msg) char *msg;
         fclose(fp);
     }
 }
+#else
+#define debug_log(msg) ((void)0)
+#endif
 
 extern char *blank, Term[], **environ;
 extern rows, cols;
@@ -93,6 +101,11 @@ int sys_nerr = 14;
 extern char *rindex(), *malloc(), *getenv(), *MakeTermcap(), *ttyname();
 static SigChld();
 static char *Filename(), **SaveArgs();
+static EnsureSockDir(), CheckSockNameForAttach();
+static ListSessions(), FindOnlySession(), WipeSessions();
+static SendAttachMsg(), ExecAttach(), DetachTerm();
+static SessionAlive();
+static HasOtherWindow();
 
 static char PtyName[32], TtyName[32];
 static char *ShellProg;
@@ -109,6 +122,8 @@ static char Esc = Ctrl('a');
 static char MetaEsc = 'a';
 static char *home;
 static HasWindow;
+int Attached = 1;
+static AttachSock = -1;
 
 struct mode
 {
@@ -125,6 +140,8 @@ static struct win *wtab[MAXWIN];
 
 #define MSG_CREATE 0
 #define MSG_ERROR 1
+#define MSG_ATTACH 2
+#define MSG_ATTACH_OK 3
 
 struct msg
 {
@@ -163,6 +180,7 @@ struct msg
 #define KEY_8 19
 #define KEY_9 20
 #define KEY_CREATE 21
+#define KEY_DETACH 22
 
 struct key
 {
@@ -173,7 +191,7 @@ struct key
 char *KeyNames[] = {
     "hardcopy", "suspend", "shell", "next", "prev", "kill", "redisplay",
     "windows", "version", "other", "select0", "select1", "select2", "select3",
-    "select4", "select5", "select6", "select7", "select8", "select9",
+    "select4", "select5", "select6", "select7", "select8", "select9", "detach",
     0};
 
 main(ac, av) char **av;
@@ -181,11 +199,13 @@ main(ac, av) char **av;
     register n, len;
     register struct win **pp, *p;
     char *ap;
+    char *attach_name = 0;
     int s;
     fd_set r;
     fd_set w;
     fd_set x;
     int aflag = 0;
+    int mode = 0;
     struct timeval tv;
     time_t now;
     char buf[IOSIZE], *myname = (ac == 0) ? "screen" : av[0];
@@ -205,13 +225,37 @@ main(ac, av) char **av;
         ap = *++av;
         if (strcmp(ap, "-c") == 0)
         {
-            if (ac < 2)
+            if (ac < 2 || mode)
                 goto help;
+            mode = 1;
             CheckSockName(1);
             s = MakeClientSocket();
             SendCreateMsg(s, ac, av, aflag);
             close(s);
             exit(0);
+        }
+        else if (strcmp(ap, "-ls") == 0)
+        {
+            if (mode)
+                goto help;
+            mode = 2;
+        }
+        else if (strcmp(ap, "-r") == 0)
+        {
+            if (mode)
+                goto help;
+            mode = 3;
+            if (ac > 1 && av[1][0] != '-')
+            {
+                attach_name = *++av;
+                --ac;
+            }
+        }
+        else if (strcmp(ap, "-wipe") == 0)
+        {
+            if (mode)
+                goto help;
+            mode = 4;
         }
         else if (strcmp(ap, "-a") == 0)
         {
@@ -237,9 +281,49 @@ main(ac, av) char **av;
         else
         {
         help:
-            Msg(0, "Use: %s [-a] [-exy] [-c cmd args]", myname);
+            Msg(0, "Use: %s [-a] [-exy] [-c cmd args] [-ls] [-r [session]] [-wipe]", myname);
         }
     }
+
+    if (mode == 2)
+    {
+        ListSessions();
+        exit(0);
+    }
+    if (mode == 3)
+    {
+        struct msg m;
+        int nread;
+        char *tp;
+
+        CheckSockNameForAttach(attach_name);
+        s = MakeClientSocket();
+        if ((tp = ttyname(0)) == 0 || *tp == '\0')
+            Msg(0, "screen -r must run on a tty.");
+        SendAttachMsg(s, tp);
+        if (read(s, &m, sizeof(m)) != sizeof(m))
+            Msg(errno, "read");
+        if (m.type == MSG_ERROR)
+        {
+            close(s);
+            Msg(0, "%s", m.m.message);
+        }
+        if (m.type != MSG_ATTACH_OK)
+        {
+            close(s);
+            Msg(0, "Invalid reply from server.");
+        }
+        while ((nread = read(s, &m, sizeof(m))) > 0)
+            ;
+        close(s);
+        exit(0);
+    }
+    if (mode == 4)
+    {
+        WipeSessions();
+        exit(0);
+    }
+
     if ((ShellProg = getenv("SHELL")) == 0)
         ShellProg = DEFAULT_SHELL;
     ShellArgs[0] = ShellProg;
@@ -266,7 +350,9 @@ main(ac, av) char **av;
     tv.tv_usec = 0;
     while (1)
     {
-        if (status)
+        int windows_gone = 0;
+
+        if (Attached && status)
         {
             time(&now);
             if (now - TimeDisplayed < MSGWAIT)
@@ -279,7 +365,7 @@ main(ac, av) char **av;
         FD_ZERO(&r);
         FD_ZERO(&w);
         FD_ZERO(&x);
-        if (!inlen)
+        if (Attached && !inlen)
             FD_SET(0, &r);
         for (pp = wtab; pp < wtab + MAXWIN; ++pp)
         {
@@ -341,10 +427,11 @@ main(ac, av) char **av;
         if (FD_ISSET(s, &r))
         {
             debug_log("LOOP: Server socket 's' has activity");
-            RemoveStatus(curr);
+            if (Attached)
+                RemoveStatus(curr);
             ReceiveMsg(s);
         }
-        if (FD_ISSET(0, &r))
+        if (Attached && FD_ISSET(0, &r))
         {
             debug_log("LOOP: Standard input has activity");
             RemoveStatus(curr);
@@ -390,7 +477,22 @@ main(ac, av) char **av;
                 }
                 if (len > 0)
                     WriteString(p, buf, len);
+                else if (len == 0)
+                {
+                    if (p == curr)
+                        curr = 0;
+                    if (p == other)
+                        other = 0;
+                    FreeWindow(p);
+                    *pp = 0;
+                    windows_gone = 1;
+                }
             }
+        }
+        if (windows_gone)
+        {
+            CheckWindows();
+            continue;
         }
         if (GotSignal && !status)
         {
@@ -514,8 +616,12 @@ static CheckWindows()
      */
     if (!curr && other)
     {
-        SwitchWindow(OtherNum);
-        return;
+        if (OtherNum >= 0 && OtherNum < MAXWIN && wtab[OtherNum])
+        {
+            SwitchWindow(OtherNum);
+            return;
+        }
+        other = 0;
     }
     if (curr && !other)
     {
@@ -550,6 +656,7 @@ InitKeytab()
     ktab['l'].type = ktab[Ctrl('l')].type = KEY_REDISPLAY;
     ktab['w'].type = ktab[Ctrl('w')].type = KEY_WINDOWS;
     ktab['v'].type = ktab[Ctrl('v')].type = KEY_VERSION;
+    ktab['d'].type = ktab[Ctrl('d')].type = KEY_DETACH;
     ktab[Esc].type = KEY_OTHER;
     for (i = 0; i <= 9; i++)
         ktab[i + '0'].type = KEY_0 + i;
@@ -600,11 +707,17 @@ static ProcessInput(buf, len) char *buf;
                         break;
                     case KEY_NEXT:
                         p = buf;
-                        SwitchWindow(NextWindow());
+                        if (HasOtherWindow())
+                            SwitchWindow(NextWindow());
+                        else
+                            Msg(0, "No other window.");
                         break;
                     case KEY_PREV:
                         p = buf;
-                        SwitchWindow(PreviousWindow());
+                        if (HasOtherWindow())
+                            SwitchWindow(PreviousWindow());
+                        else
+                            Msg(0, "No other window.");
                         break;
                     case KEY_KILL:
                         p = buf;
@@ -626,9 +739,16 @@ static ProcessInput(buf, len) char *buf;
                         p = buf;
                         Msg(0, "%s %s", ScreenVersion, AnsiVersion);
                         break;
+                    case KEY_DETACH:
+                        p = buf;
+                        DetachTerm();
+                        break;
                     case KEY_OTHER:
                         p = buf;
-                        SwitchWindow(OtherNum);
+                        if (HasOtherWindow())
+                            SwitchWindow(OtherNum);
+                        else
+                            Msg(0, "No other window.");
                         break;
                     case KEY_CREATE:
                         p = buf;
@@ -708,6 +828,16 @@ static PreviousWindow()
             break;
     }
     return pp - wtab;
+}
+
+static HasOtherWindow()
+{
+    register struct win **pp;
+
+    for (pp = wtab; pp < wtab + MAXWIN; ++pp)
+        if (*pp && *pp != curr)
+            return 1;
+    return 0;
 }
 
 static FreeWindow(wp) struct win *wp;
@@ -975,23 +1105,112 @@ static SetMode(op, np) struct mode *op, *np;
     np->m_ltchars.t_lnextc = -1;
 }
 
-static CheckSockName(client)
+static DetachTerm()
+{
+    register i;
+    register pid;
+    register mypid;
+    register f;
+    int syncfd[2];
+    char syncch;
+
+    if (!Attached)
+        return;
+    RemoveStatus(curr);
+    FinitTerm();
+    SetTTY(0, &OldMode);
+
+    if (pipe(syncfd) == -1)
+    {
+        SetTTY(0, &NewMode);
+        Activate(curr);
+        Msg(errno, "detach pipe");
+        return;
+    }
+
+    if ((pid = fork()) == -1)
+    {
+        close(syncfd[0]);
+        close(syncfd[1]);
+        SetTTY(0, &NewMode);
+        Activate(curr);
+        Msg(errno, "detach fork");
+        return;
+    }
+    if (pid > 0)
+    {
+        close(syncfd[1]);
+        (void)read(syncfd[0], &syncch, 1);
+        close(syncfd[0]);
+        (void)write(1, "[detached]\r\n", 12);
+        HasWindow = 0;
+        exit(0);
+    }
+
+    close(syncfd[0]);
+    signal(SIGHUP, SIG_IGN);
+
+    mypid = getpid();
+    setpgrp(0, mypid);
+    if ((f = open("/dev/tty", O_RDWR)) != -1)
+    {
+        ioctl(f, TIOCNOTTY, (char *)0);
+        close(f);
+    }
+
+    syncch = '1';
+    (void)write(syncfd[1], &syncch, 1);
+    close(syncfd[1]);
+
+    Attached = 0;
+    status = 0;
+    if (AttachSock != -1)
+    {
+        close(AttachSock);
+        AttachSock = -1;
+    }
+    for (i = 0; i < MAXWIN; ++i)
+        if (wtab[i])
+            wtab[i]->active = 0;
+    close(0);
+    close(1);
+    close(2);
+    if (open("/dev/null", O_RDWR) == 0)
+    {
+        dup2(0, 1);
+        dup2(0, 2);
+    }
+}
+
+static SessionAlive(path) char *path;
+{
+    register s;
+    int err;
+    int len;
+    struct sockaddr_un sun;
+
+    if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
+        return 0;
+    sun.sun_family = AF_UNIX;
+    strcpy(sun.sun_path, path);
+    len = sizeof(struct sockaddr_un);
+    if (connect(s, (struct sockaddr *)&sun, len) == -1)
+    {
+        err = errno;
+        close(s);
+        if (err == ECONNREFUSED || err == ENOENT)
+            return 0;
+        /* Unknown connect errors are treated as alive to avoid deleting live sessions. */
+        return 1;
+    }
+    close(s);
+    return 1;
+}
+
+static EnsureSockDir()
 {
     struct stat s;
-    register char *p;
 
-    if (client)
-    {
-        if ((SockName = getenv("STY")) == 0 || *SockName == '\0')
-            Msg(0, "$STY is undefined or invalid.");
-    }
-    else
-    {
-        if ((p = ttyname(0)) == 0 || (p = ttyname(1)) == 0 ||
-            (p = ttyname(2)) == 0 || *p == '\0')
-            Msg(0, "screen must run on a tty.");
-        SockName = Filename(p);
-    }
     if ((home = getenv("HOME")) == 0)
         Msg(0, "$HOME is undefined.");
     sprintf(SockPath, "%s/%s", home, SockDir);
@@ -1012,6 +1231,147 @@ static CheckSockName(client)
         if ((s.st_mode & 0777) != 0700)
             Msg(0, "Directory %s must have mode 700.", SockPath);
     }
+}
+
+static CheckSockName(client)
+{
+    register char *p;
+
+    if (client)
+    {
+        if ((SockName = getenv("STY")) == 0 || *SockName == '\0')
+            Msg(0, "$STY is undefined or invalid.");
+    }
+    else
+    {
+        if ((p = ttyname(0)) == 0 || (p = ttyname(1)) == 0 ||
+            (p = ttyname(2)) == 0 || *p == '\0')
+            Msg(0, "screen must run on a tty.");
+        SockName = Filename(p);
+    }
+    EnsureSockDir();
+    strcat(SockPath, "/");
+    strcat(SockPath, SockName);
+}
+
+static FindOnlySession(namebuf, buflen) char *namebuf;
+{
+    int count = 0;
+    DIR *dp;
+    struct direct *de;
+    char path[512];
+
+    if ((dp = opendir(SockPath)) == 0)
+        return 0;
+    while ((de = readdir(dp)) != 0)
+    {
+        if (de->d_ino == 0)
+            continue;
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' ||
+                                     (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        sprintf(path, "%s/%s", SockPath, de->d_name);
+        if (!SessionAlive(path))
+        {
+            (void)unlink(path);
+            continue;
+        }
+        strncpy(namebuf, de->d_name, buflen - 1);
+        namebuf[buflen - 1] = '\0';
+        ++count;
+    }
+    closedir(dp);
+    return count;
+}
+
+static ListSessions()
+{
+    int count = 0;
+    char path[512];
+
+    EnsureSockDir();
+    printf("There are sessions on:\n");
+    {
+        DIR *dp;
+        struct direct *de;
+
+        if ((dp = opendir(SockPath)) == 0)
+        {
+            printf("\tNo Sockets found.\n");
+            return;
+        }
+        while ((de = readdir(dp)) != 0)
+        {
+            if (de->d_ino == 0)
+                continue;
+            if (de->d_name[0] == '.' && (de->d_name[1] == '\0' ||
+                                         (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+                continue;
+            sprintf(path, "%s/%s", SockPath, de->d_name);
+            if (!SessionAlive(path))
+            {
+                (void)unlink(path);
+                continue;
+            }
+            printf("\t%s\n", de->d_name);
+            ++count;
+        }
+        closedir(dp);
+    }
+
+    if (count == 0)
+        printf("\tNo Sockets found.\n");
+}
+
+static WipeSessions()
+{
+    int count = 0;
+    DIR *dp;
+    struct direct *de;
+    char path[512];
+
+    EnsureSockDir();
+    if ((dp = opendir(SockPath)) == 0)
+    {
+        printf("No sockets found.\n");
+        return;
+    }
+    while ((de = readdir(dp)) != 0)
+    {
+        if (de->d_ino == 0)
+            continue;
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' ||
+                                     (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        sprintf(path, "%s/%s", SockPath, de->d_name);
+        if (SessionAlive(path))
+            continue;
+        if (unlink(path) == 0)
+        {
+            printf("Removed stale session %s\n", de->d_name);
+            ++count;
+        }
+    }
+    closedir(dp);
+    if (count == 0)
+        printf("No stale sockets found.\n");
+}
+
+static CheckSockNameForAttach(name) char *name;
+{
+    static char only[64];
+    register char *p;
+
+    EnsureSockDir();
+    if (name && *name)
+        SockName = name;
+    else if ((p = getenv("STY")) != 0 && *p != '\0')
+        SockName = p;
+    else if (FindOnlySession(only, sizeof(only)) == 1)
+        SockName = only;
+    else
+        Msg(0, "Specify session name: screen -r [session]");
+
     strcat(SockPath, "/");
     strcat(SockPath, SockName);
 }
@@ -1041,13 +1401,15 @@ static MakeServerSocket()
 static MakeClientSocket()
 {
     register s;
+    int len;
     struct sockaddr_un sun;
 
     if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
         Msg(errno, "socket");
     sun.sun_family = AF_UNIX;
     strcpy(sun.sun_path, SockPath);
-    if (connect(s, (struct sockaddr *)&sun, strlen(SockPath) + 2) == -1)
+    len = sizeof(struct sockaddr_un);
+    if (connect(s, (struct sockaddr *)&sun, len) == -1)
         Msg(errno, "connect: %s", SockPath);
     return s;
 }
@@ -1069,6 +1431,17 @@ static SendCreateMsg(s, ac, av, aflag) char **av;
     }
     m.m.create.nargs = n;
     m.m.create.aflag = aflag;
+    if (write(s, &m, sizeof(m)) != sizeof(m))
+        Msg(errno, "write");
+}
+
+static SendAttachMsg(s, tty) char *tty;
+{
+    struct msg m;
+
+    m.type = MSG_ATTACH;
+    strncpy(m.m.message, tty, MAXLINE - 1);
+    m.m.message[MAXLINE - 1] = '\0';
     if (write(s, &m, sizeof(m)) != sizeof(m))
         Msg(errno, "write");
 }
@@ -1104,6 +1477,11 @@ static ReceiveMsg(s)
     {
         if (len == -1)
             Msg(errno, "read");
+        else if (len == 0)
+        {
+            close(ns);
+            return;
+        }
         else
             Msg(0, "Short message (%d bytes)", len);
         close(ns);
@@ -1114,13 +1492,62 @@ static ReceiveMsg(s)
     case MSG_CREATE:
         ExecCreate(&m);
         break;
+    case MSG_ATTACH:
+        ExecAttach(ns, &m);
+        break;
     case MSG_ERROR:
         Msg(0, "%s", m.m.message);
         break;
     default:
         Msg(0, "Invalid message (type %d).", m.type);
     }
-    close(ns);
+    if (ns != AttachSock)
+        close(ns);
+}
+
+static ExecAttach(ns, mp) struct msg *mp;
+{
+    struct msg rm;
+    int tf;
+    int mypid;
+
+    if (Attached)
+    {
+        rm.type = MSG_ERROR;
+        strcpy(rm.m.message, "Session is already attached.");
+        (void)write(ns, &rm, sizeof(rm));
+        return;
+    }
+    if ((tf = open(mp->m.message, O_RDWR)) == -1)
+    {
+        rm.type = MSG_ERROR;
+        sprintf(rm.m.message, "Cannot open %s: %s", mp->m.message, sys_errlist[errno]);
+        (void)write(ns, &rm, sizeof(rm));
+        return;
+    }
+    dup2(tf, 0);
+    dup2(tf, 1);
+    dup2(tf, 2);
+    if (tf > 2)
+        close(tf);
+
+    mypid = getpid();
+    ioctl(0, TIOCSPGRP, &mypid);
+    setpgrp(0, mypid);
+
+    GetTTY(0, &OldMode);
+    SetMode(&OldMode, &NewMode);
+    SetTTY(0, &NewMode);
+    SetCurrWindow(CurrNum);
+    Activate(curr);
+    inlen = 0;
+    ESCseen = 0;
+    Attached = 1;
+    AttachSock = ns;
+
+    rm.type = MSG_ATTACH_OK;
+    rm.m.message[0] = '\0';
+    (void)write(ns, &rm, sizeof(rm));
 }
 
 static ExecCreate(mp) struct msg *mp;
@@ -1349,7 +1776,10 @@ Msg(err, fmt, p1, p2, p3, p4, p5, p6) char *fmt;
     }
     if (HasWindow)
     {
-        MakeStatus(buf, curr);
+        if (Attached)
+            MakeStatus(buf, curr);
+        else
+            debug_log(buf);
     }
     else
     {
